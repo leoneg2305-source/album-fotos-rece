@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Álbum de Fotos Compartido</title>
+  <script src="https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js"></script>
   <style>
     :root {
       --bg: #f6f4ee;
@@ -297,7 +298,7 @@
   <main class="app">
     <header class="header">
       <h1>📸 Álbum de Fotos Compartido</h1>
-      <p>Subí tus fotos para el recuerdo • Solo imágenes (JPG, PNG, WEBP)</p>
+      <p>Subí tus fotos para el recuerdo • Solo imágenes (JPG, PNG, WEBP, HEIC)</p>
     </header>
 
     <section class="card">
@@ -322,7 +323,12 @@
         <span class="pill">Solo fotos • Hasta 10 archivos</span>
       </div>
 
-      <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp" multiple />
+      <input
+        id="fileInput"
+        type="file"
+        accept="image/jpeg,image/jpg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
+        multiple
+      />
 
       <div id="previews" class="previews"></div>
 
@@ -345,12 +351,12 @@
   </main>
 
   <script>
-    // Reemplazá esta URL por la que te dio Apps Script al implementar (termina en /exec)
     const WEB_APP_URL = 'https://script.google.com/macros/s/AKfycby8XlRWQ1qmvssXTDxTvqzusWqT4vRQ33tc5BA0ZRTfauNgrjD4_L_-VfekvA0Z-xdv/exec';
 
     const MAX_FILES = 10;
     const MAX_DIMENSION = 1600;
     const JPEG_QUALITY = 0.8;
+    const STANDARD_IMAGE_MIMES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
 
     const guestNameInput = document.getElementById('guestName');
     const dropzone = document.getElementById('dropzone');
@@ -363,7 +369,6 @@
 
     let selectedFiles = []; // [{ id, name, mimeType, base64, previewUrl }]
 
-    // Recordar nombre en localStorage si vuelve a entrar
     guestNameInput.value = localStorage.getItem('album_guest_name') || '';
     guestNameInput.addEventListener('input', () => {
       localStorage.setItem('album_guest_name', guestNameInput.value.trim());
@@ -378,6 +383,39 @@
     function updateSubmitState() {
       const hasName = guestNameInput.value.trim().length > 0;
       submitBtn.disabled = !(hasName && selectedFiles.length > 0);
+    }
+
+    function isHeicFile(file) {
+      const type = (file.type || '').toLowerCase();
+      const name = (file.name || '').toLowerCase();
+      return (
+        type === 'image/heic' ||
+        type === 'image/heif' ||
+        name.endsWith('.heic') ||
+        name.endsWith('.heif')
+      );
+    }
+
+    function isAllowedImage(file) {
+      const type = (file.type || '').toLowerCase();
+      return STANDARD_IMAGE_MIMES.includes(type) || isHeicFile(file);
+    }
+
+    async function normalizeImageFile(file) {
+      if (!isHeicFile(file)) return file;
+
+      if (typeof heic2any !== 'function') {
+        throw new Error('No se pudo cargar el conversor HEIC');
+      }
+
+      const converted = await heic2any({
+        blob: file,
+        toType: 'image/jpeg',
+        quality: 0.85
+      });
+      const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
+      const newName = (file.name || 'foto.heic').replace(/\.(heic|heif)$/i, '.jpg');
+      return new File([jpegBlob], newName, { type: 'image/jpeg' });
     }
 
     function compressImage(file) {
@@ -406,9 +444,10 @@
             ctx.drawImage(img, 0, 0, width, height);
 
             const dataUrl = canvas.toDataURL('image/jpeg', JPEG_QUALITY);
+            const jpgName = (file.name || 'foto.jpg').replace(/\.(heic|heif|png|webp)$/i, '.jpg');
             resolve({
               id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-              name: file.name,
+              name: jpgName,
               mimeType: 'image/jpeg',
               base64: dataUrl,
               previewUrl: dataUrl
@@ -422,11 +461,10 @@
 
     async function handleFiles(fileList) {
       const incoming = Array.from(fileList || []);
-      const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-      const valid = incoming.filter(f => allowed.includes(f.type));
+      const valid = incoming.filter(isAllowedImage);
 
       if (valid.length < incoming.length) {
-        setStatus('Solo se permiten fotos (JPG, PNG o WEBP).', 'err');
+        setStatus('Solo se permiten fotos (JPG, PNG, WEBP o HEIC).', 'err');
       } else {
         setStatus('', 'info');
       }
@@ -436,18 +474,28 @@
 
       if (toProcess.length === 0) return;
 
+      let failedCount = 0;
       setStatus('Optimizando fotos...', 'info');
       for (const file of toProcess) {
         try {
-          const processed = await compressImage(file);
+          const normalized = await normalizeImageFile(file);
+          const processed = await compressImage(normalized);
           selectedFiles.push(processed);
         } catch (e) {
           console.error(e);
+          failedCount++;
         }
       }
       renderPreviews();
       updateSubmitState();
-      setStatus(`${selectedFiles.length} foto(s) lista(s) para enviar.`, 'ok');
+
+      if (failedCount > 0 && selectedFiles.length === 0) {
+        setStatus('No se pudo convertir/procesar la foto HEIC.', 'err');
+      } else if (failedCount > 0) {
+        setStatus(`${selectedFiles.length} foto(s) lista(s); ${failedCount} falló al convertir.`, 'err');
+      } else {
+        setStatus(`${selectedFiles.length} foto(s) lista(s) para enviar.`, 'ok');
+      }
     }
 
     function renderPreviews() {
@@ -471,6 +519,13 @@
     }
 
     dropzone.addEventListener('click', () => fileInput.click());
+    dropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        fileInput.click();
+      }
+    });
+
     fileInput.addEventListener('change', (e) => {
       handleFiles(e.target.files);
       fileInput.value = '';
